@@ -79,11 +79,28 @@ def _label_value(value: str) -> bool:
     return True
 
 
+def _canonical_key(raw_key):
+    """Normalize one label key, or return None when it is not a valid key."""
+    if not isinstance(raw_key, str):
+        return None
+    key = raw_key.strip().lower()
+    if "/" in key:
+        prefix, _, name = key.partition("/")
+        if not _label_prefix(prefix):
+            return None
+        key = prefix + "/" + name
+    else:
+        name = key
+    if not _label_name(name):
+        return None
+    return key
+
+
 def parse_review(raw):
     """Parse one AdmissionReview envelope into a flat review record."""
     if not isinstance(raw, dict):
         return None
-    if "AdmissionReview" not in str(raw.get("kind", "")):
+    if raw.get("kind") != "AdmissionReview":
         return None
     version = raw.get("apiVersion")
     if not isinstance(version, str) or not version.startswith("admission.k8s.io/"):
@@ -109,8 +126,10 @@ def parse_review(raw):
     if not isinstance(namespace, str):
         return None
     namespace = namespace.strip()
-    if kind_name not in CLUSTER_SCOPED and not namespace:
+    if kind_name in CLUSTER_SCOPED:
         namespace = ""
+    elif not namespace:
+        return None
     name = request.get("name")
     if not _dns_label(name):
         return None
@@ -154,24 +173,14 @@ def canonical_labels(labels):
         return None
     out = {}
     for raw_key, raw_value in labels.items():
-        if not isinstance(raw_key, str) or not isinstance(raw_value, str):
+        if not isinstance(raw_value, str):
             return None
-        key = raw_key.strip()
-        value = raw_value.strip()
-        if "/" in key:
-            prefix, _, name = key.partition("/")
-            prefix = prefix.lower()
-            if not _label_prefix(prefix):
-                return None
-            key = prefix + "/" + name
-        else:
-            name = key
-        if not _label_name(name):
+        key = _canonical_key(raw_key)
+        if key is None:
             return None
-        if not _label_value(value):
+        if not _label_value(raw_value):
             return None
-        if key not in out:
-            out[key] = value
+        out[key] = raw_value
     return out
 
 
@@ -189,10 +198,10 @@ def match_selector(selector, labels):
         match_labels = {}
     if not isinstance(match_labels, dict):
         return False
-    canon_selector = match_labels
+    canon_selector = canonical_labels(match_labels)
+    if canon_selector is None:
+        return False
     for key, value in canon_selector.items():
-        if not isinstance(key, str) or not isinstance(value, str):
-            return False
         if canon.get(key) != value:
             return False
     expressions = selector.get("matchExpressions")
@@ -203,10 +212,9 @@ def match_selector(selector, labels):
     for expr in expressions:
         if not isinstance(expr, dict):
             return False
-        key = expr.get("key")
-        if not isinstance(key, str) or not key.strip():
+        key = _canonical_key(expr.get("key"))
+        if key is None:
             return False
-        key = key.strip()
         operator = expr.get("operator")
         values = expr.get("values")
         if operator in ("In", "NotIn"):
@@ -214,7 +222,6 @@ def match_selector(selector, labels):
                 return False
             if any(not isinstance(v, str) for v in values):
                 return False
-            values = [v.strip() for v in values]
         elif operator in ("Exists", "DoesNotExist"):
             if values not in (None, []):
                 return False
@@ -225,7 +232,7 @@ def match_selector(selector, labels):
             if canon.get(key) not in values:
                 return False
         elif operator == "NotIn":
-            if key not in canon or canon[key] in values:
+            if key in canon and canon[key] in values:
                 return False
         elif operator == "Exists":
             if key not in canon:
@@ -246,10 +253,14 @@ def evaluate_policy(policy, review):
         rules = []
     if not isinstance(rules, list):
         return invalid
-    labels = (review.get("object") or {}).get("labels")
+    obj = review.get("object")
+    labels = obj.get("labels") if isinstance(obj, dict) else None
     ordered = sorted(
         (rule for rule in rules if isinstance(rule, dict)),
-        key=lambda rule: rule.get("priority", 0),
+        key=lambda rule: rule.get("priority", 0)
+        if isinstance(rule.get("priority", 0), int)
+        and not isinstance(rule.get("priority", 0), bool)
+        else 0,
     )
     for rule in ordered:
         priority = rule.get("priority", 0)
@@ -285,7 +296,7 @@ def evaluate_policy(policy, review):
             "rule": rule.get("name"),
             "patch": copy.deepcopy(patch),
         }
-    return {"allowed": True, "reason": "no matching rule", "rule": None, "patch": []}
+    return {"allowed": False, "reason": "no matching rule", "rule": None, "patch": []}
 
 
 def new_context():
@@ -315,7 +326,7 @@ def advance(ctx, stage, payload=None):
     if not isinstance(ctx, dict) or stage not in STAGES:
         return False
     current = STAGES.index(ctx.get("stage", "received"))
-    if STAGES.index(stage) <= current:
+    if STAGES.index(stage) != current + 1:
         ctx["audit"].append("out-of-order:" + str(stage))
         return False
     if stage == "parsed":
@@ -344,7 +355,13 @@ def rollback(ctx, reason="rollback"):
     """Restore the most recent stage checkpoint."""
     if not isinstance(ctx, dict):
         return None
-    ctx["stage"] = "parsed"
+    checkpoint = ctx.get("checkpoint")
+    if not isinstance(checkpoint, dict):
+        return None
+    ctx["stage"] = checkpoint.get("stage", "received")
+    ctx["object"] = copy.deepcopy(checkpoint.get("object"))
+    ctx["decision"] = copy.deepcopy(checkpoint.get("decision"))
+    ctx["applied"] = copy.deepcopy(checkpoint.get("applied") or [])
     ctx["audit"].append("rollback:" + str(reason))
     return ctx
 
@@ -388,9 +405,8 @@ def apply_decision(ctx, review, decision):
     patch = decision.get("patch") or []
     if not isinstance(patch, list):
         return False
-    ordered = sorted(patch, key=lambda op: str(op.get("path", "")) if isinstance(op, dict) else "")
-    seen = set()
-    for op in ordered:
+    deduped = {}
+    for op in patch:
         if not isinstance(op, dict):
             return False
         path = op.get("path")
@@ -398,11 +414,10 @@ def apply_decision(ctx, review, decision):
             return False
         if op.get("op") not in ("add", "replace", "remove"):
             return False
-        if path in seen:
-            return False
         if op.get("op") in ("add", "replace") and "value" not in op:
             return False
-        seen.add(path)
+        deduped[path] = op
+    ordered = sorted(deduped.values(), key=lambda op: op["path"])
     target = copy.deepcopy(review.get("object") or {})
     for op in ordered:
         try:
@@ -420,10 +435,10 @@ def _fingerprint(review, obj):
         "kind": review.get("kind"),
         "namespace": review.get("namespace"),
         "name": review.get("name"),
-        "labels": (obj or {}).get("labels") or {},
+        "labels": canonical_labels((obj or {}).get("labels")),
         "object": obj,
     }
-    blob = json.dumps(payload, ensure_ascii=False)
+    blob = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
@@ -449,7 +464,8 @@ def run_admission(raw, policy):
         ctx["audit"].append("parse-failed")
         return result("invalid-review")
     advance(ctx, "parsed", review)
-    labels = (review.get("object") or {}).get("labels")
+    obj = review.get("object")
+    labels = obj.get("labels") if isinstance(obj, dict) else None
     if labels is not None and canonical_labels(labels) is None:
         ctx["audit"].append("verify-failed")
         return result("invalid-labels")
